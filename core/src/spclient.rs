@@ -16,11 +16,13 @@ use crate::{
             ChallengeAnswer, ChallengeType, ClientTokenRequest, ClientTokenRequestType,
             ClientTokenResponse, ClientTokenResponseType,
         },
+        collection2v2::{CollectionItem, PageRequest, WriteRequest},
         connect::PutStateRequest,
         context::Context,
         extended_metadata::BatchedEntityRequest,
         extended_metadata::{BatchedExtensionResponse, EntityRequest, ExtensionQuery},
         extension_kind::ExtensionKind,
+        playlist4_external::ListChanges,
     },
     token::Token,
     util,
@@ -809,6 +811,129 @@ impl SpClient {
             .body(Bytes::new())?;
 
         self.session().http_client().request_body(request).await
+    }
+
+    /// Write items to a collection set (e.g. save tracks, albums, shows).
+    pub async fn collection_write(
+        &self,
+        username: &str,
+        set: &str,
+        items: &[CollectionItem],
+    ) -> SpClientResult {
+        let mut req = WriteRequest::new();
+        req.username = username.to_string();
+        req.set = set.to_string();
+        req.items = items.to_vec();
+        req.client_update_id = uuid::Uuid::new_v4().to_string();
+
+        let body = req.write_to_bytes()?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.collection-v2.spotify.proto"),
+        );
+
+        self.request_with_options(
+            &Method::POST,
+            "/collection/v2/write",
+            Some(headers),
+            Some(&body),
+            &Default::default(),
+        )
+        .await
+    }
+
+    /// Read items from a collection set (e.g. saved tracks, albums, shows).
+    pub async fn collection_page(
+        &self,
+        username: &str,
+        set: &str,
+        pagination_token: &str,
+        limit: i32,
+    ) -> SpClientResult {
+        let mut req = PageRequest::new();
+        req.username = username.to_string();
+        req.set = set.to_string();
+        req.pagination_token = pagination_token.to_string();
+        req.limit = limit;
+
+        let body = req.write_to_bytes()?;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/vnd.collection-v2.spotify.proto"),
+        );
+
+        self.request_with_options(
+            &Method::POST,
+            "/collection/v2/paging",
+            Some(headers),
+            Some(&body),
+            &Default::default(),
+        )
+        .await
+    }
+
+    /// GET JSON from an endpoint via the spclient proxy.
+    pub async fn get_json(&self, endpoint: &str) -> SpClientResult {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        self.request_with_options(
+            &Method::GET,
+            endpoint,
+            Some(headers),
+            None,
+            &NO_METRICS_AND_SALT,
+        )
+        .await
+    }
+
+    /// PUT JSON to an endpoint via the spclient proxy.
+    pub async fn put_json(&self, endpoint: &str, body: Option<&str>) -> SpClientResult {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        self.request_with_options(
+            &Method::PUT,
+            endpoint,
+            Some(headers),
+            body.map(|b| b.as_bytes()),
+            &NO_METRICS_AND_SALT,
+        )
+        .await
+    }
+
+    /// Modify a playlist by appending items.
+    pub async fn playlist_modify(
+        &self,
+        playlist_id: &str,
+        changes: &ListChanges,
+    ) -> SpClientResult {
+        let endpoint = format!("/playlist/v2/playlist/{playlist_id}/changes");
+        self.request_with_protobuf_and_options(
+            &Method::POST,
+            &endpoint,
+            None,
+            changes,
+            &NO_METRICS_AND_SALT,
+        )
+        .await
+    }
+
+    /// Modify the user's rootlist (create/remove playlists).
+    pub async fn rootlist_modify(&self, changes: &ListChanges) -> SpClientResult {
+        let user = self.session().username();
+        let endpoint = format!("/playlist/v2/user/{user}/rootlist/changes");
+        self.request_with_protobuf_and_options(
+            &Method::POST,
+            &endpoint,
+            None,
+            changes,
+            &NO_METRICS_AND_SALT,
+        )
+        .await
     }
 
     // Audio preview in 96 kbps MP3, unencrypted
