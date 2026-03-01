@@ -20,7 +20,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
-use librespot_core::{Error, FileId, Session, cdn_url::CdnUrl};
+use librespot_core::{Error, FileId, Session, cdn_url::CdnUrl, error::ErrorKind};
 
 use self::receive::audio_file_fetch;
 
@@ -101,7 +101,7 @@ pub struct AudioFetchParams {
 impl Default for AudioFetchParams {
     fn default() -> Self {
         let minimum_download_size = 64 * 1024;
-        let minimum_throughput = 8 * 1024;
+        let minimum_throughput = 2 * 1024;
         Self {
             minimum_download_size,
             minimum_throughput,
@@ -446,6 +446,7 @@ impl AudioFileStreaming {
         let minimum_download_size = AudioFetchParams::get().minimum_download_size;
 
         let mut response_streamer_url = None;
+        let mut had_timeout = false;
         let urls = cdn_url.try_get_urls()?;
         for url in &urls {
             // When the audio file is really small, this `download_size` may turn out to be
@@ -460,7 +461,7 @@ impl AudioFileStreaming {
             // Get the first chunk with the headers to get the file size.
             // The remainder of that chunk with possibly also a response body is then
             // further processed in `audio_file_fetch`.
-            let streamer_result = tokio::time::timeout(Duration::from_secs(10), streamer.next())
+            let streamer_result = tokio::time::timeout(Duration::from_secs(20), streamer.next())
                 .await
                 .map_err(|_| AudioFileError::WaitTimeout.into())
                 .and_then(|x| x.ok_or_else(|| AudioFileError::NoData.into()))
@@ -471,11 +472,22 @@ impl AudioFileStreaming {
                     response_streamer_url = Some((r, streamer, url));
                     break;
                 }
-                Err(e) => warn!("Fetching {url} failed with error {e:?}, trying next"),
+                Err(e) => {
+                    if e.kind == ErrorKind::DeadlineExceeded {
+                        had_timeout = true;
+                    }
+                    warn!("Fetching {url} failed with error {e:?}, trying next");
+                }
             }
         }
 
         let Some((response, streamer, url)) = response_streamer_url else {
+            if had_timeout {
+                return Err(Error::deadline_exceeded(format!(
+                    "{} URLs failed (timeout), none left to try",
+                    urls.len()
+                )));
+            }
             return Err(Error::unavailable(format!(
                 "{} URLs failed, none left to try",
                 urls.len()

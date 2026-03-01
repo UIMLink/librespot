@@ -24,14 +24,14 @@ use crate::{
     audio_backend::Sink,
     config::{Bitrate, NormalisationMethod, NormalisationType, PlayerConfig},
     convert::Converter,
-    core::{Error, Session, SpotifyId, SpotifyUri, util::SeqGenerator},
+    core::{Error, Session, SpotifyId, SpotifyUri, error::ErrorKind, util::SeqGenerator},
     decoder::{AudioDecoder, AudioPacket, AudioPacketPosition, SymphoniaDecoder},
     local_file::{LocalFileLookup, create_local_file_lookup},
     metadata::audio::{AudioFileFormat, AudioFiles, AudioItem},
     mixer::VolumeGetter,
 };
 use futures_util::{
-    StreamExt, TryFutureExt, future, future::FusedFuture,
+    FutureExt, StreamExt, future, future::FusedFuture,
     stream::futures_unordered::FuturesUnordered,
 };
 use librespot_metadata::{audio::UniqueFields, track::Tracks};
@@ -153,6 +153,12 @@ pub struct QueueTrack {
     pub provider: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum TrackLoadError {
+    Unavailable,
+    Timeout,
+}
+
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     // Play request id changed
@@ -206,6 +212,11 @@ pub enum PlayerEvent {
     },
     // The player was unable to load the requested track.
     Unavailable {
+        play_request_id: u64,
+        track_id: SpotifyUri,
+    },
+    // The player timed out loading the requested track (slow connection).
+    Timeout {
         play_request_id: u64,
         track_id: SpotifyUri,
     },
@@ -278,6 +289,9 @@ impl PlayerEvent {
                 play_request_id, ..
             }
             | Unavailable {
+                play_request_id, ..
+            }
+            | Timeout {
                 play_request_id, ..
             }
             | Playing {
@@ -711,7 +725,7 @@ enum PlayerPreload {
     None,
     Loading {
         track_id: SpotifyUri,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, TrackLoadError>> + Send>>,
     },
     Ready {
         track_id: SpotifyUri,
@@ -727,7 +741,7 @@ enum PlayerState {
         track_id: SpotifyUri,
         play_request_id: u64,
         start_playback: bool,
-        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send>>,
+        loader: Pin<Box<dyn FusedFuture<Output = Result<PlayerLoadedTrackData, TrackLoadError>> + Send>>,
     },
     Paused {
         track_id: SpotifyUri,
@@ -993,7 +1007,7 @@ impl PlayerTrackLoader {
         &self,
         track_uri: SpotifyUri,
         position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    ) -> Result<PlayerLoadedTrackData, TrackLoadError> {
         match track_uri {
             SpotifyUri::Track { .. } | SpotifyUri::Episode { .. } => {
                 self.load_remote_track(track_uri, position_ms).await
@@ -1001,7 +1015,7 @@ impl PlayerTrackLoader {
             SpotifyUri::Local { .. } => self.load_local_track(track_uri, position_ms).await,
             _ => {
                 error!("Cannot handle load of track with URI: <{track_uri}>",);
-                None
+                Err(TrackLoadError::Unavailable)
             }
         }
     }
@@ -1010,12 +1024,12 @@ impl PlayerTrackLoader {
         &self,
         track_uri: SpotifyUri,
         position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    ) -> Result<PlayerLoadedTrackData, TrackLoadError> {
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
             Err(_) => {
                 warn!("<{track_uri}> could not be converted to a base62 ID");
-                return None;
+                return Err(TrackLoadError::Unavailable);
             }
         };
 
@@ -1024,12 +1038,16 @@ impl PlayerTrackLoader {
                 Some(audio) => audio,
                 None => {
                     warn!("spotify:track:<{}> is not available", track_id.to_base62());
-                    return None;
+                    return Err(TrackLoadError::Unavailable);
                 }
             },
             Err(e) => {
                 error!("Unable to load audio item: {e:?}");
-                return None;
+                return Err(if e.kind == ErrorKind::DeadlineExceeded {
+                    TrackLoadError::Timeout
+                } else {
+                    TrackLoadError::Unavailable
+                });
             }
         };
 
@@ -1082,11 +1100,13 @@ impl PlayerTrackLoader {
                         "<{}> is not available in any supported format",
                         audio_item.name
                     );
-                    return None;
+                    return Err(TrackLoadError::Unavailable);
                 }
             };
 
-        let bytes_per_second = self.stream_data_rate(format)?;
+        let bytes_per_second = self
+            .stream_data_rate(format)
+            .ok_or(TrackLoadError::Unavailable)?;
 
         // This is only a loop to be able to reload the file if an error occurred
         // while opening a cached file.
@@ -1097,13 +1117,19 @@ impl PlayerTrackLoader {
                 Ok(encrypted_file) => encrypted_file,
                 Err(e) => {
                     error!("Unable to load encrypted file: {e:?}");
-                    return None;
+                    return Err(if e.kind == ErrorKind::DeadlineExceeded {
+                        TrackLoadError::Timeout
+                    } else {
+                        TrackLoadError::Unavailable
+                    });
                 }
             };
 
             let is_cached = encrypted_file.is_cached();
 
-            let stream_loader_controller = encrypted_file.get_stream_loader_controller().ok()?;
+            let stream_loader_controller = encrypted_file
+                .get_stream_loader_controller()
+                .map_err(|_| TrackLoadError::Unavailable)?;
 
             // Not all audio files are encrypted. If we can't get a key, try loading the track
             // without decryption. If the file was encrypted after all, the decoder will fail
@@ -1136,7 +1162,7 @@ impl PlayerTrackLoader {
                 Ok(audio_file) => audio_file,
                 Err(e) => {
                     error!("PlayerTrackLoader::load_track error opening subfile: {e}");
-                    return None;
+                    return Err(TrackLoadError::Unavailable);
                 }
             };
 
@@ -1180,12 +1206,12 @@ impl PlayerTrackLoader {
                         Some(cache) => {
                             if cache.remove_file(file_id).is_err() {
                                 error!("Error removing file from cache");
-                                return None;
+                                return Err(TrackLoadError::Unavailable);
                             }
                         }
                         None => {
                             error!("If the audio file is cached, a cache should exist");
-                            return None;
+                            return Err(TrackLoadError::Unavailable);
                         }
                     }
 
@@ -1194,7 +1220,7 @@ impl PlayerTrackLoader {
                 }
                 Err(e) => {
                     error!("Unable to read audio file: {e}");
-                    return None;
+                    return Err(TrackLoadError::Unavailable);
                 }
             };
 
@@ -1221,7 +1247,7 @@ impl PlayerTrackLoader {
                     error!(
                         "PlayerTrackLoader::load_track error seeking to starting position {position_ms}: {e}"
                     );
-                    return None;
+                    return Err(TrackLoadError::Unavailable);
                 }
             };
 
@@ -1232,7 +1258,7 @@ impl PlayerTrackLoader {
 
             info!("<{}> ({} ms) loaded", audio_item.name, duration_ms);
 
-            return Some(PlayerLoadedTrackData {
+            return Ok(PlayerLoadedTrackData {
                 decoder,
                 normalisation_data,
                 stream_loader_controller,
@@ -1249,26 +1275,26 @@ impl PlayerTrackLoader {
         &self,
         track_uri: SpotifyUri,
         position_ms: u32,
-    ) -> Option<PlayerLoadedTrackData> {
+    ) -> Result<PlayerLoadedTrackData, TrackLoadError> {
         info!("Loading local file with Spotify URI <{}>", track_uri);
 
         let SpotifyUri::Local { duration, .. } = track_uri else {
             error!("Unable to determine track duration for local file: not a local file URI");
-            return None;
+            return Err(TrackLoadError::Unavailable);
         };
 
         let entry = self.local_file_lookup.get(&track_uri);
 
         let Some(path) = entry else {
             error!("Unable to find file path for local file <{track_uri}>");
-            return None;
+            return Err(TrackLoadError::Unavailable);
         };
 
         let src = match File::open(path) {
             Ok(src) => src,
             Err(e) => {
                 error!("Failed to open local file: {e}");
-                return None;
+                return Err(TrackLoadError::Unavailable);
             }
         };
 
@@ -1281,7 +1307,7 @@ impl PlayerTrackLoader {
             Ok(decoder) => decoder,
             Err(e) => {
                 error!("Error decoding local file: {e}");
-                return None;
+                return Err(TrackLoadError::Unavailable);
             }
         };
 
@@ -1299,11 +1325,13 @@ impl PlayerTrackLoader {
                 error!(
                     "PlayerTrackLoader::load_local_track error seeking to starting position {position_ms}: {e}"
                 );
-                return None;
+                return Err(TrackLoadError::Unavailable);
             }
         };
 
-        let file_size = fs::metadata(path).ok()?.len();
+        let file_size = fs::metadata(path)
+            .map_err(|_| TrackLoadError::Unavailable)?
+            .len();
         let bytes_per_second = (file_size / duration.as_secs()) as usize;
 
         let stream_loader_controller = StreamLoaderController::from_local_file(file_size);
@@ -1312,7 +1340,7 @@ impl PlayerTrackLoader {
 
         info!("Loaded <{name}> from path <{}>", path.display());
 
-        Some(PlayerLoadedTrackData {
+        Ok(PlayerLoadedTrackData {
             decoder,
             normalisation_data,
             stream_loader_controller,
@@ -1401,14 +1429,23 @@ impl Future for PlayerInternal {
                                 exit(1);
                             }
                         }
-                        Poll::Ready(Err(e)) => {
-                            error!(
-                                "Skipping to next track, unable to load track <{track_id:?}>: {e:?}"
-                            );
-                            self.send_event(PlayerEvent::Unavailable {
-                                track_id,
-                                play_request_id,
-                            })
+                        Poll::Ready(Err(e)) => match e {
+                            TrackLoadError::Timeout => {
+                                error!("Track load timed out for <{track_id:?}>");
+                                self.send_event(PlayerEvent::Timeout {
+                                    track_id,
+                                    play_request_id,
+                                })
+                            }
+                            TrackLoadError::Unavailable => {
+                                error!(
+                                    "Skipping to next track, unable to load track <{track_id:?}>"
+                                );
+                                self.send_event(PlayerEvent::Unavailable {
+                                    track_id,
+                                    play_request_id,
+                                })
+                            }
                         }
                         Poll::Pending => (),
                     }
@@ -2427,7 +2464,8 @@ impl PlayerInternal {
         &mut self,
         spotify_uri: SpotifyUri,
         position_ms: u32,
-    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, ()>> + Send + 'static {
+    ) -> impl FusedFuture<Output = Result<PlayerLoadedTrackData, TrackLoadError>> + Send + 'static
+    {
         // This method creates a future that returns the loaded stream and associated info.
         // Ideally all work should be done using asynchronous code. However, seek() on the
         // audio stream is implemented in a blocking fashion. Thus, we can't turn it into future
@@ -2440,16 +2478,15 @@ impl PlayerInternal {
             local_file_lookup: self.local_file_lookup.clone(),
         };
 
-        let (result_tx, result_rx) = oneshot::channel();
+        let (result_tx, result_rx) =
+            oneshot::channel::<Result<PlayerLoadedTrackData, TrackLoadError>>();
 
         let load_handles_clone = self.load_handles.clone();
         let handle = tokio::runtime::Handle::current();
 
         let load_handle = thread::spawn(move || {
-            let data = handle.block_on(loader.load_track(spotify_uri, position_ms));
-            if let Some(data) = data {
-                let _ = result_tx.send(data);
-            }
+            let result = handle.block_on(loader.load_track(spotify_uri, position_ms));
+            let _ = result_tx.send(result);
 
             let mut load_handles = load_handles_clone.lock().expect(LOAD_HANDLES_POISON_MSG);
             load_handles.remove(&thread::current().id());
@@ -2458,7 +2495,10 @@ impl PlayerInternal {
         let mut load_handles = self.load_handles.lock().expect(LOAD_HANDLES_POISON_MSG);
         load_handles.insert(load_handle.thread().id(), load_handle);
 
-        result_rx.map_err(|_| ())
+        result_rx.map(|r| match r {
+            Ok(inner) => inner,
+            Err(_) => Err(TrackLoadError::Unavailable),
+        })
     }
 
     fn preload_data_before_playback(&mut self) -> PlayerResult {
