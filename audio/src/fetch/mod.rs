@@ -468,10 +468,17 @@ impl AudioFileStreaming {
                 .and_then(|x| x.map_err(Error::from));
 
             match streamer_result {
-                Ok(r) => {
+                Ok(r) if r.status() == StatusCode::PARTIAL_CONTENT => {
                     response_streamer_url = Some((r, streamer, url));
                     break;
                 }
+                // A non-206 status (e.g. a 500 from a bad CDN edge) is a successful
+                // transport-level response, so fall through to the next URL instead
+                // of settling on it. See librespot-org/librespot#1722.
+                Ok(r) => warn!(
+                    "Fetching {url} returned {} (expected 206 Partial Content), trying next",
+                    r.status()
+                ),
                 Err(e) => {
                     if e.kind == ErrorKind::DeadlineExceeded {
                         had_timeout = true;
