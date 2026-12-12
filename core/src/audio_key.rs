@@ -88,7 +88,7 @@ impl AudioKeyManager {
         });
 
         self.send_key_request(seq, track, file)?;
-        const KEY_RESPONSE_TIMEOUT: Duration = Duration::from_millis(1500);
+        const KEY_RESPONSE_TIMEOUT: Duration = Duration::from_millis(5000);
         match tokio::time::timeout(KEY_RESPONSE_TIMEOUT, rx).await {
             Err(_) => {
                 error!("Audio key response timeout");

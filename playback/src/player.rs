@@ -1131,16 +1131,33 @@ impl PlayerTrackLoader {
                 .get_stream_loader_controller()
                 .map_err(|_| TrackLoadError::Unavailable)?;
 
-            // Not all audio files are encrypted. If we can't get a key, try loading the track
-            // without decryption. If the file was encrypted after all, the decoder will fail
-            // parsing and bail out, so we should be safe from outputting ear-piercing noise.
-            let key = match self.session.audio_key().request(track_id, file_id).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    warn!("Unable to load key, continuing without decryption: {e}");
-                    None
+            // Spotify streams are encrypted. Previously a failed key request fell through to
+            // "continuing without decryption", which feeds ciphertext to the demuxer and spams
+            // "skipping junk" / "invalid mpeg audio header" until the decoder gives up. Fail
+            // fast instead, with a message that says why. Retry once: the request has a short
+            // timeout and mobile networks are slow.
+            let mut key = None;
+            let mut last_key_error = None;
+            for attempt in 1..=2 {
+                match self.session.audio_key().request(track_id, file_id).await {
+                    Ok(k) => {
+                        key = Some(k);
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("Audio key request {attempt}/2 failed: {e}");
+                        last_key_error = Some(e);
+                    }
                 }
+            }
+            let Some(key) = key else {
+                error!(
+                    "Spotify gave no audio key ({}). Refused keys mean this account/client cannot stream via librespot (librespot #1649).",
+                    last_key_error.map(|e| e.to_string()).unwrap_or_default()
+                );
+                return Err(TrackLoadError::Unavailable);
             };
+            let key = Some(key);
 
             let mut decrypted_file = AudioDecrypt::new(key, encrypted_file);
 
